@@ -136,7 +136,7 @@ namespace
 
     // Standard gate threshold per amp: more gain = more noise = harder gate.
     constexpr float standardGateDb = -81.0f;
-    constexpr float ampGateDb[] = { -64.0f, -60.0f, -54.0f, -71.0f };
+    constexpr float ampGateDb[] = { -64.0f, -71.0f, -71.0f, -71.0f };
 }
 
 juce::String EmberAmpProcessor::ampName (int amp)
