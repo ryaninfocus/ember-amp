@@ -136,7 +136,7 @@ namespace
 
     // Standard gate threshold per amp: more gain = more noise = harder gate.
     constexpr float standardGateDb = -81.0f;
-    constexpr float ampGateDb[] = { -81.0f, -81.0f, -81.0f, -81.0f };
+    constexpr float ampGateDb[] = { -64.0f, -60.0f, -54.0f, -54.0f };
 }
 
 juce::String EmberAmpProcessor::ampName (int amp)
@@ -286,40 +286,43 @@ float PitchShifter::process (float x, float ratio) noexcept
 }
 
 //==============================================================================
-void HardGate::prepare (double sr)
+void HardGate::prepare (double sr, int maxBlock)
 {
-    envRel  = std::exp (-1.0f / (0.012f * (float) sr));        // detector release 12 ms
-    gAtt    = 1.0f - std::exp (-1.0f / (0.0004f * (float) sr)); // opens in ~0.4 ms
-    gRel    = 1.0f - std::exp (-1.0f / (0.040f * (float) sr));  // closes over ~40 ms
-    holdLen = (int) (0.040 * sr);
+    gains.assign ((size_t) juce::jmax (1, maxBlock), 1.0f);
+    envRel  = std::exp (-1.0f / (0.010f * (float) sr));        // detector follows the note's decay (10 ms)
+    gAtt    = 1.0f - std::exp (-1.0f / (0.001f * (float) sr));  // opens in ~1 ms
+    gRel    = 1.0f - std::exp (-1.0f / (0.050f * (float) sr));  // fades down over ~50 ms
+    holdLen = (int) (0.010 * sr);                                // short hold, only refreshed by real playing
     hpA     = 1.0f / (1.0f + juce::MathConstants<float>::twoPi * 70.0f / (float) sr);
     reset();
 }
 
 void HardGate::reset()
 {
-    env = gain = hpY = hpX = 0.0f;
+    env = hpY = hpX = 0.0f;
+    gainDb = -rangeDb;
     hold = 0;
-    open = false;
 }
 
-void HardGate::process (float* x, int n, float thresholdDb) noexcept
+void HardGate::detect (const float* key, int n, float thresholdDb) noexcept
 {
-    const float openT  = juce::Decibels::decibelsToGain (thresholdDb);
-    const float closeT = juce::Decibels::decibelsToGain (thresholdDb - 4.0f);
+    if ((int) gains.size() < n) gains.resize ((size_t) n);
+    const float openT = juce::Decibels::decibelsToGain (thresholdDb);
     for (int i = 0; i < n; ++i)
     {
-        // detector: high-passed (ignores hum), peak envelope
-        hpY = hpA * (hpY + x[i] - hpX);
-        hpX = x[i];
+        // detector: high-passed (ignores hum), peak envelope of the clean guitar
+        hpY = hpA * (hpY + key[i] - hpX);
+        hpX = key[i];
         env = juce::jmax (std::abs (hpY), env * envRel);
 
-        if (env > openT)        { open = true; hold = holdLen; }
-        else if (env < closeT)  { if (hold > 0) --hold; else open = false; }
+        // downward expander: full level above the threshold, 3 dB down per dB below it, at most rangeDb
+        float target = 0.0f;
+        if (env >= openT)   hold = holdLen;
+        else if (hold > 0)  --hold;
+        else                target = juce::jmax (-rangeDb, ratio * (juce::Decibels::gainToDecibels (env, -200.0f) - thresholdDb));
 
-        const float target = open ? 1.0f : 0.0f;
-        gain += (target > gain ? gAtt : gRel) * (target - gain);
-        x[i] *= gain;
+        gainDb += (target > gainDb ? gAtt : gRel) * (target - gainDb);
+        gains[(size_t) i] = juce::Decibels::decibelsToGain (gainDb, -rangeDb);
     }
 }
 
@@ -650,8 +653,8 @@ void EmberAmpProcessor::selectAmp (int amp)
         set ("reverbSize", 0.35f);
     }
 
-    // ...and the gate goes to this amp's standard level (more gain = harder gate)
-    if (auto* param = apvts.getParameter ("gateOn")) param->setValueNotifyingHost (1.0f);
+    // ...and the gate goes to this amp's standard level (more gain = harder gate); Clean starts with it off
+    if (auto* param = apvts.getParameter ("gateOn")) param->setValueNotifyingHost (amp == clean ? 0.0f : 1.0f);
     if (auto* param = apvts.getParameter ("gate"))   param->setValueNotifyingHost (param->convertTo0to1 (ampGateDb[amp]));
 }
 
@@ -672,7 +675,7 @@ void EmberAmpProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
     dynGainDb = 0.0f;
 
     juce::dsp::ProcessSpec monoSpec { sampleRate, (juce::uint32) samplesPerBlock, 1 };
-    gate.prepare (sampleRate);
+    gate.prepare (sampleRate, samplesPerBlock);
 
     ampComp.prepare (monoSpec);
     ampComp.setAttack (10.0f);      // keeps the pick attack
@@ -1152,9 +1155,10 @@ void EmberAmpProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mi
         }
     }
 
-    // --- Noise gate ---
-    if (pGateOn->load() > 0.5f)
-        gate.process (x, n, pGate->load());
+    // --- Noise gate: listens to the clean guitar here, turns the volume down after the amp (below) ---
+    const bool gateOn = pGateOn->load() > 0.5f;
+    if (gateOn)
+        gate.detect (x, n, pGate->load());
 
     // --- Compressor: squeezes the decaying part of each note back up so it rings longer ---
     const float sus = pCompOn->load() > 0.5f ? pSustain->load() : 0.0f;
@@ -1336,7 +1340,8 @@ void EmberAmpProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mi
     // low-end resonance, amp volume, and the switching fade
     ampVolume.setTargetValue (dB (k.volume->load()));
     for (int i = 0; i < n; ++i)
-        x[i] = depth.process (x[i]) * ampVolume.getNextValue() * switchGain.getNextValue() * dynGain[(size_t) i];
+        x[i] = depth.process (x[i]) * ampVolume.getNextValue() * switchGain.getNextValue() * dynGain[(size_t) i]
+                 * (gateOn ? gate.gainAt (i) : 1.0f);   // noise gate, after the amp's gain and before delay/reverb
 
     // ===== Post EQ (crossfaded in/out so switching it never clicks) =====
     // low cut, the 4 bands, high cut: each fades in / out on its own switch
@@ -1560,7 +1565,7 @@ void EmberAmpProcessor::setCurrentProgram (int index)
     set (ampParamID (f.amp, "sustain"), f.ampSustain);
     if (f.amp != clean) set (ampParamID (f.amp, "drive"), f.ampDrive);
 
-    set ("gateOn", 1.0f);                 set ("gate", ampGateDb[f.amp]);
+    set ("gateOn", f.amp == clean ? 0.0f : 1.0f);   set ("gate", ampGateDb[f.amp]);
     set ("compOn", f.compOn ? 1.0f : 0.0f);   set ("sustain", f.sustain);
     set ("odOn", f.odOn ? 1.0f : 0.0f);       set ("boost", f.boost);
     applyingPreset = true;

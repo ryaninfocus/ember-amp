@@ -43,21 +43,26 @@ private:
 };
 
 //==============================================================================
-/** Noise gate built for high gain: opens instantly on your pick attack, holds 40 ms, and only
-    closes once the signal drops 4 dB below the threshold (so decaying notes don't flutter it),
-    then fades fully to silence. The detector ignores mains hum below ~70 Hz. */
+/** Noise gate built for high gain: a downward expander keyed from the clean guitar signal
+    (before the amp) but applied after the amp and cab, so it also removes the hiss the amp's
+    gain adds. Opens in ~1 ms on your pick, then fades down smoothly as the note dies away
+    instead of chopping it. The detector ignores mains hum below ~70 Hz. */
 class HardGate
 {
 public:
-    void prepare (double sampleRate);
+    void prepare (double sampleRate, int maxBlock);
     void reset();
-    void process (float* x, int n, float thresholdDb) noexcept;
+    /** Reads the clean signal (not changed) and works out the gain for each sample. */
+    void detect (const float* key, int n, float thresholdDb) noexcept;
+    /** Gain for sample i of the last detect() call. */
+    float gainAt (int i) const noexcept { return gains[(size_t) i]; }
 
 private:
+    static constexpr float rangeDb = 50.0f, ratio = 3.0f;
+    std::vector<float> gains;
     float envRel = 0.0f, gAtt = 0.0f, gRel = 0.0f, hpA = 0.0f;
     int holdLen = 0, hold = 0;
-    float env = 0.0f, gain = 0.0f, hpY = 0.0f, hpX = 0.0f;
-    bool open = false;
+    float env = 0.0f, gainDb = 0.0f, hpY = 0.0f, hpX = 0.0f;
 };
 
 //==============================================================================
