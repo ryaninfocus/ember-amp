@@ -104,6 +104,30 @@ static void applyLowLatencyBuffer (juce::AudioDeviceManager& dm, int minSize)
         dm.setAudioDeviceSetup (setup, true);
     }
 }
+
+#if JUCE_WINDOWS
+// Plain "Windows Audio" runs on a fixed ~10 ms period the buffer box can't change, and DirectSound adds
+// far more. Move either to WASAPI low-latency mode on the same devices; keep the old mode if that fails.
+static bool useLowLatencyWindowsAudio (juce::AudioDeviceManager& dm)
+{
+    const auto oldType = dm.getCurrentAudioDeviceType();
+    if (oldType != "Windows Audio" && oldType != "DirectSound") return false;
+    const auto oldSetup = dm.getAudioDeviceSetup();
+
+    dm.setCurrentAudioDeviceType ("Windows Audio (Low Latency Mode)", true);
+    if (dm.getCurrentAudioDeviceType() == oldType) return false;   // this Windows doesn't offer it
+
+    if (dm.setAudioDeviceSetup (oldSetup, true).isEmpty() && dm.getCurrentAudioDevice() != nullptr)
+    {
+        applyLowLatencyBuffer (dm, 64);
+        return true;
+    }
+
+    dm.setCurrentAudioDeviceType (oldType, true);
+    dm.setAudioDeviceSetup (oldSetup, true);
+    return false;
+}
+#endif
 #endif
 
 //==============================================================================
@@ -2276,6 +2300,14 @@ EmberAmpEditor::EmberAmpEditor (EmberAmpProcessor& p)
 
             if (auto* settings = holder->settings.get())
             {
+               #if JUCE_WINDOWS
+                if (! settings->getBoolValue ("emberWinLowLatencyMode", false))   // once: later picks in Audio Settings stay yours
+                {
+                    settings->setValue ("emberWinLowLatencyMode", true);
+                    if (useLowLatencyWindowsAudio (holder->deviceManager))
+                        PreferredAudio::record (holder->deviceManager, *settings, true);   // so restore() doesn't bring back the old buffer
+                }
+               #endif
                 if (! settings->getBoolValue ("emberLowLatencyApplied", false))
                 {
                     applyLowLatencyBuffer (holder->deviceManager, 64);
